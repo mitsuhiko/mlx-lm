@@ -1,6 +1,7 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import argparse
+import ast
 import json
 import logging
 import pickle
@@ -58,6 +59,11 @@ class ToolCallFormatter:
         self._tools = tools
         self._streaming = streaming
 
+    def next_index(self):
+        idx = self._idx
+        self._idx += 1
+        return idx
+
     def _format(self, tc):
         tc_id = tc.pop("id", None) or str(uuid.uuid4())
         tc["arguments"] = json.dumps(tc["arguments"], ensure_ascii=False)
@@ -67,8 +73,7 @@ class ToolCallFormatter:
             "id": tc_id,
         }
         if self._streaming:
-            out["index"] = self._idx
-            self._idx += 1
+            out["index"] = self.next_index()
         return out
 
     def __call__(self, tool_calls):
@@ -89,6 +94,317 @@ class ToolCallFormatter:
                 parsed = [parsed]
             result.extend(self._format(tc) for tc in parsed)
         return result
+
+
+_QWEN_STRING_TYPES = {"string", "str", "text", "varchar", "char", "enum"}
+
+
+def _json_string_fragment(text):
+    """Return ``text`` escaped for insertion into an open JSON string."""
+    return json.dumps(text, ensure_ascii=False)[1:-1]
+
+
+def _keep_possible_prefix(text, prefixes):
+    """Keep only the longest suffix that may be a prefix of one of ``prefixes``."""
+    if not text:
+        return ""
+    max_len = max(len(prefix) for prefix in prefixes)
+    for size in range(min(len(text), max_len - 1), 0, -1):
+        suffix = text[-size:]
+        if any(prefix.startswith(suffix) for prefix in prefixes):
+            return suffix
+    return ""
+
+
+class _Qwen3CoderToolCallStream:
+    """Incrementally convert Qwen3-Coder XML tool calls to OpenAI deltas.
+
+    Qwen emits tool calls as XML-ish parameter blocks.  OpenAI-compatible
+    clients expect a stream of JSON argument string fragments instead.  This
+    class keeps just enough structure to emit the function name as soon as it is
+    known and to stream string parameters while preserving a final JSON object.
+    Non-string parameters are buffered until their closing tag so they can be
+    parsed and serialized as valid JSON.
+    """
+
+    _FUNCTION_START = "<function="
+    _FUNCTION_END = "</function>"
+    _PARAM_START = "<parameter="
+    _PARAM_END = "</parameter>"
+
+    def __init__(self, tool_parser, tools, index_factory):
+        self._tool_parser = tool_parser
+        self._tools = tools
+        self._index_factory = index_factory
+        self._index = None
+        self._id = None
+
+        self._buffer = ""
+        self._state = "before_function"
+        self._function_name = None
+        self._param_name = None
+        self._param_buffer = ""
+        self._drop_leading_newline = False
+        self._arguments_started = False
+        self._done = False
+        self._has_streamed = False
+
+    @property
+    def has_streamed(self):
+        return self._has_streamed
+
+    def feed(self, text):
+        if self._done:
+            return []
+
+        self._buffer += text
+        deltas = []
+        while True:
+            if self._state == "before_function":
+                progressed = self._consume_before_function(deltas)
+            elif self._state == "function":
+                progressed = self._consume_function(deltas)
+            elif self._state == "string_param":
+                progressed = self._consume_string_param(deltas)
+            elif self._state == "buffered_param":
+                progressed = self._consume_buffered_param(deltas)
+            else:
+                progressed = False
+
+            if not progressed:
+                break
+
+        if deltas:
+            self._has_streamed = True
+        return deltas
+
+    def finish(self):
+        return self.feed("")
+
+    def _ensure_call_identity(self):
+        if self._index is None:
+            self._index = self._index_factory()
+        if self._id is None:
+            self._id = str(uuid.uuid4())
+
+    def _start_delta(self):
+        self._ensure_call_identity()
+        return {
+            "index": self._index,
+            "id": self._id,
+            "type": "function",
+            "function": {"name": self._function_name, "arguments": ""},
+        }
+
+    def _args_delta(self, text):
+        if not text:
+            return None
+        self._ensure_call_identity()
+        return {"index": self._index, "function": {"arguments": text}}
+
+    def _append_args_delta(self, deltas, text):
+        delta = self._args_delta(text)
+        if delta is not None:
+            deltas.append(delta)
+
+    def _consume_before_function(self, deltas):
+        start = self._buffer.find(self._FUNCTION_START)
+        if start < 0:
+            self._buffer = _keep_possible_prefix(self._buffer, [self._FUNCTION_START])
+            return False
+        if start > 0:
+            self._buffer = self._buffer[start:]
+
+        name_start = len(self._FUNCTION_START)
+        name_end = self._buffer.find(">", name_start)
+        if name_end < 0:
+            return False
+
+        self._function_name = self._buffer[name_start:name_end].strip()
+        self._buffer = self._buffer[name_end + 1 :]
+        self._state = "function"
+        deltas.append(self._start_delta())
+        return True
+
+    def _consume_function(self, deltas):
+        param_start = self._buffer.find(self._PARAM_START)
+        function_end = self._buffer.find(self._FUNCTION_END)
+
+        if function_end >= 0 and (param_start < 0 or function_end < param_start):
+            if self._arguments_started:
+                self._append_args_delta(deltas, "}")
+            else:
+                self._append_args_delta(deltas, "{}")
+            self._buffer = self._buffer[function_end + len(self._FUNCTION_END) :]
+            self._state = "done"
+            self._done = True
+            return True
+
+        if param_start < 0:
+            self._buffer = _keep_possible_prefix(
+                self._buffer, [self._PARAM_START, self._FUNCTION_END]
+            )
+            return False
+        if param_start > 0:
+            self._buffer = self._buffer[param_start:]
+
+        name_start = len(self._PARAM_START)
+        name_end = self._buffer.find(">", name_start)
+        if name_end < 0:
+            return False
+
+        self._param_name = self._buffer[name_start:name_end].strip()
+        self._buffer = self._buffer[name_end + 1 :]
+        prefix = "{" if not self._arguments_started else ","
+        self._arguments_started = True
+        prefix += json.dumps(self._param_name, ensure_ascii=False) + ":"
+
+        if self._param_is_string(self._param_name):
+            prefix += '"'
+            self._drop_leading_newline = True
+            self._state = "string_param"
+        else:
+            self._param_buffer = ""
+            self._state = "buffered_param"
+
+        self._append_args_delta(deltas, prefix)
+        return True
+
+    def _consume_string_param(self, deltas):
+        param_end = self._buffer.find(self._PARAM_END)
+        if param_end >= 0:
+            value = self._clean_string_chunk(self._buffer[:param_end], final=True)
+            self._buffer = self._buffer[param_end + len(self._PARAM_END) :]
+            if value:
+                self._append_args_delta(deltas, _json_string_fragment(value))
+            self._append_args_delta(deltas, '"')
+            self._param_name = None
+            self._state = "function"
+            return True
+
+        keep = len(self._PARAM_END) - 1
+        if len(self._buffer) <= keep:
+            return False
+
+        value = self._clean_string_chunk(self._buffer[:-keep], final=False)
+        self._buffer = self._buffer[-keep:]
+        if value:
+            self._append_args_delta(deltas, _json_string_fragment(value))
+        return True
+
+    def _consume_buffered_param(self, deltas):
+        param_end = self._buffer.find(self._PARAM_END)
+        if param_end >= 0:
+            value = self._param_buffer + self._buffer[:param_end]
+            self._buffer = self._buffer[param_end + len(self._PARAM_END) :]
+            value = self._clean_complete_param_value(value)
+            value = self._parse_complete_param_value(value)
+            self._append_args_delta(deltas, json.dumps(value, ensure_ascii=False))
+            self._param_name = None
+            self._param_buffer = ""
+            self._state = "function"
+            return True
+
+        keep = len(self._PARAM_END) - 1
+        if len(self._buffer) <= keep:
+            return False
+
+        self._param_buffer += self._buffer[:-keep]
+        self._buffer = self._buffer[-keep:]
+        return True
+
+    def _clean_string_chunk(self, value, final=False):
+        if self._drop_leading_newline and value:
+            if value.startswith("\n"):
+                value = value[1:]
+            self._drop_leading_newline = False
+        if final and value.endswith("\n"):
+            value = value[:-1]
+        return value
+
+    def _clean_complete_param_value(self, value):
+        if value.startswith("\n"):
+            value = value[1:]
+        if value.endswith("\n"):
+            value = value[:-1]
+        return value
+
+    def _parse_complete_param_value(self, value):
+        if self._function_name is not None and self._param_name is not None:
+            tool_text = (
+                f"<function={self._function_name}>"
+                f"<parameter={self._param_name}>{value}</parameter>"
+                "</function>"
+            )
+            try:
+                parsed = self._tool_parser(tool_text, self._tools)
+                if isinstance(parsed, list):
+                    parsed = parsed[0] if parsed else {}
+                return parsed.get("arguments", {}).get(self._param_name, value)
+            except Exception:
+                pass
+
+        try:
+            return json.loads(value)
+        except Exception:
+            pass
+        try:
+            return ast.literal_eval(value)
+        except Exception:
+            return value
+
+    def _param_is_string(self, param_name):
+        if self._tools is None or self._function_name is None:
+            return True
+
+        for tool in self._tools:
+            if not isinstance(tool, dict):
+                continue
+            function = tool.get("function")
+            if not function or function.get("name") != self._function_name:
+                continue
+            parameters = function.get("parameters") or {}
+            properties = parameters.get("properties") or {}
+            param = properties.get(param_name) or {}
+            param_type = param.get("type", "string")
+            if isinstance(param_type, list):
+                return any(
+                    str(t).strip().lower() in _QWEN_STRING_TYPES for t in param_type
+                )
+            return str(param_type).strip().lower() in _QWEN_STRING_TYPES
+
+        return True
+
+
+class ToolCallStreamingFormatter:
+    """Create OpenAI ``delta.tool_calls`` while model-native tool text streams."""
+
+    def __init__(self, tool_parser, tools, index_factory):
+        self._tool_parser = tool_parser
+        self._tools = tools
+        self._index_factory = index_factory
+        self._active = None
+
+    def start(self):
+        self._active = None
+        parser_module = getattr(self._tool_parser, "__module__", "")
+        if parser_module.endswith(".qwen3_coder"):
+            self._active = _Qwen3CoderToolCallStream(
+                self._tool_parser, self._tools, self._index_factory
+            )
+
+    def feed(self, text):
+        if self._active is None:
+            return []
+        return self._active.feed(text)
+
+    def finish(self):
+        if self._active is None:
+            return [], False
+        deltas = self._active.finish()
+        streamed = self._active.has_streamed
+        self._active = None
+        return deltas, streamed
 
 
 def convert_chat(messages: List[dict], role_mapping: Optional[dict] = None):
@@ -1436,8 +1752,23 @@ class APIHandler(BaseHTTPRequestHandler):
             self._set_completion_headers(200)
             logging.debug("Starting completion:")
 
-        # Tool call formatter
+        # Tool call formatters
         tool_formatter = ToolCallFormatter(ctx.tool_parser, request.tools, self.stream)
+        tool_streamer = ToolCallStreamingFormatter(
+            ctx.tool_parser, request.tools, tool_formatter.next_index
+        )
+
+        def write_stream_response(
+            text="", finish_reason=None, tool_calls=None, reasoning_text=""
+        ):
+            resp = self.generate_response(
+                text,
+                finish_reason,
+                tool_calls=tool_calls,
+                reasoning_text=reasoning_text,
+            )
+            self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
+            self.wfile.flush()
 
         # Variables to save the generated text, tokens, logprobs, tools etc
         prev_state = None
@@ -1460,12 +1791,24 @@ class APIHandler(BaseHTTPRequestHandler):
                 if gen.state == "reasoning":
                     reasoning_text += gen.text
                 elif gen.state == "tool":
+                    if prev_state != "tool" and self.stream:
+                        tool_streamer.start()
                     tool_text += gen.text
+                    if self.stream:
+                        for tool_delta in tool_streamer.feed(gen.text):
+                            write_stream_response(tool_calls=[tool_delta])
                 elif gen.state == "normal":
                     if prev_state == "tool":
-                        tool_calls.append(tool_text)
-                        tool_text = ""
                         made_tool_call = True
+                        if self.stream:
+                            tool_deltas, streamed_tool_call = tool_streamer.finish()
+                            for tool_delta in tool_deltas:
+                                write_stream_response(tool_calls=[tool_delta])
+                            if not streamed_tool_call:
+                                tool_calls.append(tool_text)
+                        else:
+                            tool_calls.append(tool_text)
+                        tool_text = ""
                     text += gen.text
 
                 # Add the tokens and logprobs to the vars.
@@ -1480,14 +1823,12 @@ class APIHandler(BaseHTTPRequestHandler):
                     and gen.state != "tool"
                     and (text or tool_calls or reasoning_text)
                 ):
-                    resp = self.generate_response(
+                    write_stream_response(
                         text,
                         None,
                         tool_calls=tool_formatter(tool_calls),
                         reasoning_text=reasoning_text,
                     )
-                    self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
-                    self.wfile.flush()
                     reasoning_text = ""
                     text = ""
                     tool_calls = []
@@ -1497,22 +1838,30 @@ class APIHandler(BaseHTTPRequestHandler):
 
                 prev_state = gen.state
 
-            if prev_state == "tool" and tool_text:
-                tool_calls.append(tool_text)
-                made_tool_call = True
+            if prev_state == "tool":
+                if self.stream:
+                    tool_deltas, streamed_tool_call = tool_streamer.finish()
+                    for tool_delta in tool_deltas:
+                        write_stream_response(tool_calls=[tool_delta])
+                    if streamed_tool_call:
+                        made_tool_call = True
+                    elif tool_text:
+                        tool_calls.append(tool_text)
+                        made_tool_call = True
+                elif tool_text:
+                    tool_calls.append(tool_text)
+                    made_tool_call = True
 
             if finish_reason == "stop" and made_tool_call:
                 finish_reason = "tool_calls"
 
             if self.stream:
-                resp = self.generate_response(
+                write_stream_response(
                     text,
                     finish_reason,
                     tool_calls=tool_formatter(tool_calls),
                     reasoning_text=reasoning_text,
                 )
-                self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
-                self.wfile.flush()
                 if (
                     self.stream_options is not None
                     and self.stream_options["include_usage"]

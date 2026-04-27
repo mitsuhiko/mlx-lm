@@ -16,6 +16,8 @@ from mlx_lm.server import (
     LRUPromptCache,
     Response,
     ResponseGenerator,
+    ToolCallFormatter,
+    ToolCallStreamingFormatter,
     _process_control_tokens,
 )
 from mlx_lm.utils import load
@@ -154,6 +156,80 @@ class TestProcessControlTokens(unittest.TestCase):
         self.assertEqual(
             [t.state for t in out],
             ["tool", "tool", "tool", "normal", "normal"],
+        )
+
+
+class TestToolCallStreamingFormatter(unittest.TestCase):
+    @staticmethod
+    def _qwen_tools():
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "limit": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+
+    def _stream_qwen_chunks(self, chunks):
+        from mlx_lm.tool_parsers import qwen3_coder
+
+        formatter = ToolCallFormatter(
+            qwen3_coder.parse_tool_call, self._qwen_tools(), streaming=True
+        )
+        streamer = ToolCallStreamingFormatter(
+            qwen3_coder.parse_tool_call, self._qwen_tools(), formatter.next_index
+        )
+        streamer.start()
+        deltas = []
+        for chunk in chunks:
+            deltas.extend(streamer.feed(chunk))
+        final_deltas, streamed = streamer.finish()
+        deltas.extend(final_deltas)
+        self.assertTrue(streamed)
+        return deltas
+
+    def test_qwen3_coder_streams_arguments_as_json_deltas(self):
+        deltas = self._stream_qwen_chunks(
+            [
+                "\n<func",
+                "tion=run_command>\n<parameter=command>\nabcdefghijklmnop",
+                "qrstuvwxyz\n</parameter>\n<parameter=limit>",
+                "3</parameter>\n</function>\n",
+            ]
+        )
+
+        self.assertEqual(deltas[0]["index"], 0)
+        self.assertEqual(deltas[0]["type"], "function")
+        self.assertEqual(deltas[0]["function"]["name"], "run_command")
+        arguments = "".join(
+            delta["function"].get("arguments", "") for delta in deltas
+        )
+        self.assertEqual(
+            json.loads(arguments),
+            {"command": "abcdefghijklmnopqrstuvwxyz", "limit": 3},
+        )
+
+    def test_qwen3_coder_streaming_escapes_string_chunks(self):
+        deltas = self._stream_qwen_chunks(
+            [
+                "<function=run_command><parameter=command>\nquote: ",
+                '" and slash: \\</parameter></function>',
+            ]
+        )
+
+        arguments = "".join(
+            delta["function"].get("arguments", "") for delta in deltas
+        )
+        self.assertEqual(
+            json.loads(arguments), {"command": 'quote: " and slash: \\' }
         )
 
 
